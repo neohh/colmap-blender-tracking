@@ -1,20 +1,28 @@
-"""Video -> COLMAP 4.2.1 (global_mapper = GLOMAP) -> Blender .blend pipeline.
+"""Video -> COLMAP 4.2.1 (global_mapper = GLOMAP) -> Blender .blend camera-tracking pipeline.
 
 Usage:
   python track_video.py                 # take the newest video from 02 VIDEOS and process it
   python track_video.py <name-or-stem>  # pick a specific video from 02 VIDEOS
   options: --no-open   do not open Blender GUI after finishing
            --fps N     extract frames at N fps (default: native fps of the video)
+           --duration S / --frames N  process only the first S seconds / first N frames
+           --mask-dir DIR  per-frame masks (<DIR>/00000/0.png, 00001/0.png ...; white = object to exclude)
+           --mask-grow N   dilate the excluded object mask by N px (default 0)
            --overlap N sequential matching overlap (default 15)
+           --peak-threshold X  SIFT peak threshold (default COLMAP 0.00667; 0.003 = more features)
            --max-size N max image size for SIFT extraction (default 1920; -1 = original)
-           --threads N global_mapper threads (default: all cores)
+           --threads N mapper threads (default: all cores)
+           --mapper auto|global|incremental  (default auto: global_mapper, fallback to incremental)
+           --scene NAME  scene folder name in 04 SCENES
 
 Folders (relative to the workspace root, parent of 05 SCRIPT):
   01 COLMAP      COLMAP 4.2.1 CUDA build (global_mapper = GLOMAP)
   02 VIDEOS      the video(s) to process
   03 FFMPEG      ffmpeg / ffprobe
-  04 SCENES      <video>/images, database, sparse_global/0, MVI_<video>_tracked.blend, pipeline.log
+  04 SCENES      <scene>/images, masks, database, sparse_global|sparse_incremental/0, <scene>_tracked.blend, pipeline.log, result.json
   05 SCRIPT      this script + blender_make.py + photogrammetry_importer.zip
+
+Env overrides: BLENDER (path to blender.exe), TRACK_PYTHON (only used by run_track.bat).
 """
 import argparse
 import json
@@ -39,8 +47,24 @@ FFPROBE = FFBIN / 'ffprobe.exe'
 SCENES_DIR = ROOT / '04 SCENES'
 ADDON_ZIP = SCRIPT_DIR / 'photogrammetry_importer.zip'
 BLENDER_SCRIPT = SCRIPT_DIR / 'blender_make.py'
-BLENDER = os.environ.get('BLENDER', r'C:\Program Files (x86)\Steam\steamapps\common\Blender\blender.exe')
 VIDEO_EXT = ('.mp4', '.mov', '.mkv', '.avi', '.m4v', '.webm')
+
+
+def find_blender():
+    """blender.exe: $BLENDER -> PATH -> standard Windows install locations."""
+    cands = [os.environ.get('BLENDER'), shutil.which('blender')]
+    for base in (r'C:\Program Files\Blender Foundation', r'C:\Program Files (x86)\Steam\steamapps\common\Blender'):
+        p = Path(base)
+        if p.is_dir():
+            cands.append(str(p / 'blender.exe'))
+            cands += [str(x / 'blender.exe') for x in sorted(p.glob('Blender*'), reverse=True)]
+    for c in cands:
+        if c and Path(c).is_file():
+            return str(c)
+    return r'C:\Program Files\Blender Foundation\Blender\blender.exe'
+
+
+BLENDER = find_blender()
 
 
 class Runner:
