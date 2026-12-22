@@ -1,0 +1,17 @@
+# downloaded tools / binaries
+/01 COLMAP/
+/03 FFMPEG/
+/05 SCRIPT/photogrammetry_importer.zip
+
+# per-project data
+/02 VIDEOS/
+/04 SCENES/
+
+# python
+__pycache__/
+*.pyc
+
+# blender / misc
+*.blend
+*.blend1
+*.log
