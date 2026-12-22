@@ -1,28 +1,20 @@
-"""Video -> COLMAP 4.2.1 (global_mapper = GLOMAP) -> Blender .blend camera-tracking pipeline.
+"""Video -> COLMAP 4.2.1 (global_mapper = GLOMAP) -> Blender .blend pipeline.
 
 Usage:
   python track_video.py                 # take the newest video from 02 VIDEOS and process it
   python track_video.py <name-or-stem>  # pick a specific video from 02 VIDEOS
   options: --no-open   do not open Blender GUI after finishing
            --fps N     extract frames at N fps (default: native fps of the video)
-           --duration S / --frames N  process only the first S seconds / first N frames
-           --mask-dir DIR  per-frame masks (<DIR>/00000/0.png, 00001/0.png ...; white = object to exclude)
-           --mask-grow N   dilate the excluded object mask by N px (default 0)
            --overlap N sequential matching overlap (default 15)
-           --peak-threshold X  SIFT peak threshold (default COLMAP 0.00667; 0.003 = more features)
            --max-size N max image size for SIFT extraction (default 1920; -1 = original)
-           --threads N mapper threads (default: all cores)
-           --mapper auto|global|incremental  (default auto: global_mapper, fallback to incremental)
-           --scene NAME  scene folder name in 04 SCENES
+           --threads N global_mapper threads (default: all cores)
 
 Folders (relative to the workspace root, parent of 05 SCRIPT):
   01 COLMAP      COLMAP 4.2.1 CUDA build (global_mapper = GLOMAP)
   02 VIDEOS      the video(s) to process
   03 FFMPEG      ffmpeg / ffprobe
-  04 SCENES      <scene>/images, masks, database, sparse_global|sparse_incremental/0, <scene>_tracked.blend, pipeline.log, result.json
+  04 SCENES      <video>/images, database, sparse_global/0, MVI_<video>_tracked.blend, pipeline.log
   05 SCRIPT      this script + blender_make.py + photogrammetry_importer.zip
-
-Env overrides: BLENDER (path to blender.exe), TRACK_PYTHON (only used by run_track.bat).
 """
 import argparse
 import json
@@ -47,24 +39,8 @@ FFPROBE = FFBIN / 'ffprobe.exe'
 SCENES_DIR = ROOT / '04 SCENES'
 ADDON_ZIP = SCRIPT_DIR / 'photogrammetry_importer.zip'
 BLENDER_SCRIPT = SCRIPT_DIR / 'blender_make.py'
+BLENDER = os.environ.get('BLENDER', r'C:\Program Files (x86)\Steam\steamapps\common\Blender\blender.exe')
 VIDEO_EXT = ('.mp4', '.mov', '.mkv', '.avi', '.m4v', '.webm')
-
-
-def find_blender():
-    """blender.exe: $BLENDER -> PATH -> standard Windows install locations."""
-    cands = [os.environ.get('BLENDER'), shutil.which('blender')]
-    for base in (r'C:\Program Files\Blender Foundation', r'C:\Program Files (x86)\Steam\steamapps\common\Blender'):
-        p = Path(base)
-        if p.is_dir():
-            cands.append(str(p / 'blender.exe'))
-            cands += [str(x / 'blender.exe') for x in sorted(p.glob('Blender*'), reverse=True)]
-    for c in cands:
-        if c and Path(c).is_file():
-            return str(c)
-    return r'C:\Program Files\Blender Foundation\Blender\blender.exe'
-
-
-BLENDER = find_blender()
 
 
 class Runner:
@@ -138,8 +114,10 @@ def probe_video(video, r):
         return float(s)
 
     fps_rate = st.get('r_frame_rate') or st.get('avg_frame_rate')
+    avg_rate = st.get('avg_frame_rate') or fps_rate
     return dict(width=int(st['width']), height=int(st['height']), rate=fps_rate,
-                fps=frac(fps_rate), duration=float(fmt.get('duration', 0.0)),
+                fps=frac(fps_rate), avg_rate=avg_rate, avg_fps=frac(avg_rate),
+                duration=float(fmt.get('duration', 0.0)),
                 size=int(fmt.get('size', 0)), codec=st.get('codec_name'), pix_fmt=st.get('pix_fmt'))
 
 
@@ -214,6 +192,8 @@ def main():
     ap.add_argument('--fps', default=None)
     ap.add_argument('--overlap', type=int, default=15)
     ap.add_argument('--frames', type=int, default=None, help='process only the first N frames (after fps extraction)')
+    ap.add_argument('--native-frames', action='store_true',
+                    help='extract frames 1:1 as stored (no fps resampling; for VFR videos so frame count == mask count); fps = avg_frame_rate')
     ap.add_argument('--max-size', type=int, default=1920)
     ap.add_argument('--threads', type=int, default=os.cpu_count() or 8)
     ap.add_argument('--mapper', choices=('auto', 'global', 'incremental'), default='auto',
@@ -258,18 +238,26 @@ def main():
     # 1. probe + frames ------------------------------------------------------
     info = probe_video(video, r)
     r.write('video: %dx%d %.3f fps (%s) %.2fs %d bytes' % (info['width'], info['height'], info['fps'], info['rate'], info['duration'], info['size']))
-    rate = args.fps if args.fps else info['rate']
-    fps_val = float(rate.split('/')[0]) / float(rate.split('/')[1]) if '/' in str(rate) else float(rate)
-    extract_cmd = [FFMPEG, '-y', '-loglevel', 'error']
-    if args.duration:
-        extract_cmd += ['-t', str(args.duration)]
-    extract_cmd += ['-i', video, '-map', '0:v:0', '-vf', 'fps=%s' % rate]
+    if args.native_frames and not args.fps:
+        rate = info['avg_rate']
+        fps_val = info['avg_fps'] or info['fps']
+        extract_cmd = [FFMPEG, '-y', '-loglevel', 'error']
+        if args.duration:
+            extract_cmd += ['-t', str(args.duration)]
+        extract_cmd += ['-i', video, '-map', '0:v:0', '-fps_mode', 'passthrough']
+    else:
+        rate = args.fps if args.fps else info['rate']
+        fps_val = float(rate.split('/')[0]) / float(rate.split('/')[1]) if '/' in str(rate) else float(rate)
+        extract_cmd = [FFMPEG, '-y', '-loglevel', 'error']
+        if args.duration:
+            extract_cmd += ['-t', str(args.duration)]
+        extract_cmd += ['-i', video, '-map', '0:v:0', '-vf', 'fps=%s' % rate]
     if args.frames:
         extract_cmd += ['-frames:v', str(args.frames)]
     extract_cmd += ['-qscale:v', '2', images / 'frame_%06d.jpg']
     r.run(extract_cmd, 'extract frames')
     n_frames = len(list(images.glob('frame_*.jpg')))
-    r.write('extracted frames: %d (fps %s%s)' % (n_frames, rate, ', first %ss only' % args.duration if args.duration else ''))
+    r.write('extracted frames: %d (fps %s %.3f%s%s)' % (n_frames, rate, fps_val, ', native frames' if args.native_frames and not args.fps else '', ', first %ss only' % args.duration if args.duration else ''))
     if n_frames < 2:
         raise SystemExit('Too few frames extracted')
 
